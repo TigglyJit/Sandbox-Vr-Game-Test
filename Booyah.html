@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sandbox VR</title>
+<style>
+  body{margin:0;overflow:hidden;background:#1b2230;font-family:system-ui,sans-serif;color:#fff}
+  #tip{position:fixed;top:12px;left:12px;right:12px;font-size:14px;pointer-events:none}
+  canvas{touch-action:none}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+  "cannon-es":"https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+}}
+</script>
+</head>
+<body>
+<div id="tip">Quest: tap Enter VR, then hold grip or trigger near the box. Phone: tap to toss a box.</div>
+<script type="module">
+import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.xr.enabled = true;
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b2230);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 100);
+camera.position.set(0, 1.6, 0.6);
+camera.lookAt(0, 0.9, -0.8);
+// The player rig: moving it moves your head and hands together
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(3, 6, 2);
+scene.add(sun);
+
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.allowSleep = true;
+world.defaultContactMaterial.friction = 0.5;
+world.defaultContactMaterial.restitution = 0.2;
+
+// Everything physical goes in this list. Dummies and weapons can use it later.
+const entities = [];
+
+function spawnBox({ size = [0.2, 0.2, 0.2], pos = [0, 1, 0], mass = 1,
+                    color = 0xf2a33a, grabbable = true } = {}) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size),
+    new THREE.MeshLambertMaterial({ color }));
+  const body = new CANNON.Body({ mass,
+    shape: new CANNON.Box(new CANNON.Vec3(size[0]/2, size[1]/2, size[2]/2)),
+    position: new CANNON.Vec3(...pos) });
+  mesh.position.set(...pos);
+  scene.add(mesh);
+  world.addBody(body);
+  const e = { mesh, body, mass, grabbable, home: pos, held: false };
+  entities.push(e);
+  return e;
+}
+
+// Platform (top surface at floor height), a stand, and the box
+spawnBox({ size: [10, 0.5, 10], pos: [0, -0.25, 0], mass: 0, color: 0x5b6b82, grabbable: false });
+spawnBox({ size: [0.6, 0.8, 0.4], pos: [0, 0.4, -0.7], mass: 0, color: 0x39455a, grabbable: false });
+spawnBox({ pos: [0, 0.91, -0.6] });
+const grid = new THREE.GridHelper(10, 10, 0x8fa3c0, 0x748aa8);
+grid.position.y = 0.002;
+scene.add(grid);
+
+// Hands
+const hands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  grip.add(new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.05, 0.11),
+    new THREE.MeshLambertMaterial({ color: 0x7fd1c7 })));
+  rig.add(grip);
+  const hand = { grip, item: null, offset: new THREE.Vector3(),
+                 rot: new THREE.Quaternion(), trail: [] };
+  const controller = renderer.xr.getController(i);
+  rig.add(controller);
+  for (const n of ['squeeze', 'select']) {
+    controller.addEventListener(n + 'start', () => grab(hand));
+    controller.addEventListener(n + 'end', () => release(hand));
+  }
+  controller.addEventListener('disconnected', () => release(hand));
+  return hand;
+});
+
+const hp = new THREE.Vector3(), hq = new THREE.Quaternion();
+
+function grab(hand) {
+  if (hand.item) return;
+  hand.grip.getWorldPosition(hp);
+  hand.grip.getWorldQuaternion(hq);
+  let best = null, dist = 0.3;
+  for (const e of entities) {
+    const d = e.mesh.position.distanceTo(hp);
+    if (e.grabbable && !e.held && d < dist) { best = e; dist = d; }
+  }
+  if (!best) return;
+  const inv = hq.clone().invert();
+  hand.offset.copy(best.mesh.position).sub(hp).applyQuaternion(inv);
+  hand.rot.copy(inv).multiply(best.mesh.quaternion);
+  best.held = true;
+  best.body.type = CANNON.Body.KINEMATIC;
+  best.body.velocity.setZero();
+  best.body.angularVelocity.setZero();
+  best.body.wakeUp();
+  hand.item = best;
+  hand.trail = [];
+}
+
+function release(hand) {
+  const e = hand.item;
+  if (!e) return;
+  hand.item = null;
+  e.held = false;
+  e.body.type = CANNON.Body.DYNAMIC;
+  e.body.wakeUp();
+  // Throw speed comes from the last few frames of hand movement
+  const a = hand.trail[0], b = hand.trail.at(-1);
+  if (a && b && b.t > a.t) {
+    const v = b.p.clone().sub(a.p).divideScalar(b.t - a.t);
+    e.body.velocity.set(v.x, v.y, v.z);
+  }
+}
+
+function follow(hand, t) {
+  const e = hand.item;
+  if (!e) return;
+  hand.grip.getWorldPosition(hp);
+  hand.grip.getWorldQuaternion(hq);
+  const p = hand.offset.clone().applyQuaternion(hq).add(hp);
+  const q = hq.clone().multiply(hand.rot);
+  e.body.position.copy(p);
+  e.body.quaternion.copy(q);
+  e.body.velocity.setZero();
+  hand.trail.push({ p, t });
+  if (hand.trail.length > 6) hand.trail.shift();
+}
+
+// FPS counter that stays in view inside the headset
+const label = document.createElement('canvas');
+label.width = 256; label.height = 64;
+const ctx = label.getContext('2d');
+const tex = new THREE.CanvasTexture(label);
+const hud = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false }));
+hud.scale.set(0.16, 0.04, 1);
+hud.position.set(-0.18, 0.14, -0.6);
+camera.add(hud);
+let frames = 0, since = 0;
+
+function showFps(n) {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 256, 64);
+  ctx.fillStyle = n >= 70 ? '#7dff8a' : '#ffb347';
+  ctx.font = 'bold 40px sans-serif';
+  ctx.fillText(n + ' fps', 20, 46);
+  tex.needsUpdate = true;
+}
+showFps(0);
+
+// Phone and desktop preview: tap to toss a box (capped to avoid lag)
+const tossed = [];
+renderer.domElement.addEventListener('pointerdown', () => {
+  const e = spawnBox({ pos: [(Math.random() - 0.5) * 0.4, 1.5, 0], color: 0xd9534f });
+  e.body.velocity.set(0, 1, -2);
+  tossed.push(e);
+  if (tossed.length > 15) {
+    const old = tossed.shift();
+    hands.forEach(h => { if (h.item === old) h.item = null; });
+    scene.remove(old.mesh);
+    old.mesh.geometry.dispose();
+    old.mesh.material.dispose();
+    world.removeBody(old.body);
+    entities.splice(entities.indexOf(old), 1);
+  }
+});
+
+// Left stick walks where you look, right stick snap turns 45 degrees
+const UP = new THREE.Vector3(0, 1, 0);
+const fwd = new THREE.Vector3(), side = new THREE.Vector3(), head = new THREE.Vector3();
+let canTurn = true;
+
+function move(dt) {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  for (const src of session.inputSources) {
+    if (!src.gamepad) continue;
+    const x = src.gamepad.axes[2] ?? 0, y = src.gamepad.axes[3] ?? 0;
+    if (src.handedness === 'left' && Math.hypot(x, y) > 0.15) {
+      camera.getWorldDirection(fwd);
+      fwd.y = 0;
+      fwd.normalize();
+      side.crossVectors(fwd, UP);
+      rig.position.addScaledVector(fwd, -y * 2 * dt).addScaledVector(side, x * 2 * dt);
+    }
+    if (src.handedness === 'right') {
+      if (canTurn && Math.abs(x) > 0.7) {
+        const a = -Math.sign(x) * Math.PI / 4;
+        camera.getWorldPosition(head);
+        rig.position.sub(head).applyAxisAngle(UP, a).add(head);
+        rig.rotateY(a);
+        canTurn = false;
+      } else if (Math.abs(x) < 0.3) canTurn = true;
+    }
+  }
+  // Keep your head over the platform
+  camera.getWorldPosition(head);
+  rig.position.x += THREE.MathUtils.clamp(head.x, -4.8, 4.8) - head.x;
+  rig.position.z += THREE.MathUtils.clamp(head.z, -4.8, 4.8) - head.z;
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  move(dt);
+  rig.updateMatrixWorld(true);
+  hands.forEach(h => follow(h, t));
+  world.step(1 / 72, dt, 4);
+  for (const e of entities) {
+    if (e.body.position.y < -5) {   // fell off: put it back
+      e.body.position.set(...e.home);
+      e.body.velocity.setZero();
+      e.body.angularVelocity.setZero();
+    }
+    e.mesh.position.copy(e.body.position);
+    e.mesh.quaternion.copy(e.body.quaternion);
+  }
+  frames++;
+  if (t - since >= 0.5) {
+    showFps(Math.round(frames / (t - since)));
+    frames = 0; since = t;
+  }
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
