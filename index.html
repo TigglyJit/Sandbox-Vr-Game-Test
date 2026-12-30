@@ -18,7 +18,7 @@
 </script>
 </head>
 <body>
-<div id="tip">Quest: tap Enter VR, then point at a box and hold grip to pull it in. Swing a hand to knock someone over. Phone: tap to throw a box.</div>
+<div id="tip">Quest: tap Enter VR, then point at a box and hold grip to pull it in. Grip to grab a limb. Punch them to stagger or knock out. Phone: tap to throw a box.</div>
 <script type="module">
 import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
@@ -202,7 +202,7 @@ function findTarget(hand) {
 }
 
 function grab(hand) {
-  if (hand.item) return;
+  if (hand.item || hand.npcGrab || grabNpc(hand)) return;
   const e = findTarget(hand);
   if (!e) return;
   hand.anchor.getWorldQuaternion(hq);
@@ -224,6 +224,11 @@ function grab(hand) {
 }
 
 function release(hand) {
+  if (hand.npcGrab) {          // let go: they keep only their own momentum
+    const g = hand.npcGrab, P = g.npc.body?.pts;
+    if (P) for (const j of [g.a, g.b]) P[j].o = sub(P[j].p, limit(sub(P[j].p, P[j].o), 2.5 * STEP));
+    hand.npcGrab = null;
+  }
   const e = hand.item;
   if (!e) return;
   hand.item = null;
@@ -232,7 +237,8 @@ function release(hand) {
   e.body.wakeUp();
   // Throw speed comes from the last few frames of movement
   const a = hand.trail[0], b = hand.trail.at(-1);
-  if (a && b && b.t > a.t) {
+  if (hand.pulling) e.body.velocity.setZero();
+  else if (a && b && b.t > a.t) {
     const v = b.p.clone().sub(a.p).divideScalar(b.t - a.t);
     e.body.velocity.set(v.x, v.y, v.z);
   }
@@ -254,7 +260,7 @@ function follow(hand, t, dt) {
   e.body.position.copy(p);
   e.body.quaternion.copy(hq.clone().multiply(hand.rot));
   e.body.velocity.setZero();
-  hand.trail.push({ p, t });
+  if (!hand.pulling) hand.trail.push({ p, t });
   if (hand.trail.length > 6) hand.trail.shift();
 }
 
@@ -273,7 +279,7 @@ function pose(hand, dt) {
     j.rotation.x = -(0.12 + look.curl[i] * (k ? 1.4 : 1.15));
   }));
   look.thumb.forEach((j, k) => { j.rotation.x = -(0.1 + look.curl[4] * (k ? 0.9 : 0.6)); });
-  if (!hand.item) {
+  if (!hand.item && !hand.npcGrab) {
     const e = findTarget(hand);
     if (e) {
       hand.ring.position.copy(e.mesh.position);
@@ -520,7 +526,7 @@ function stepBodies(bodies, world) {
   const h = STEP;
   for (const body of bodies) {
     const P = body.pts, names = Object.keys(P);
-    if (names.some(n => P[n].pin)) { body.asleep = false; body.calm = 0; body.age = 0; }
+    if (body.grabs?.length || body.muscle) { body.asleep = false; body.calm = 0; body.age = 0; }
     if (body.asleep) continue;
     body.age += h;
     const vel = {};
@@ -538,12 +544,8 @@ function stepBodies(bodies, world) {
       let v = add(mean, limit(sub(vel[n], mean), 2.5 * h));
       v = limit(mul(v, .996), 7 * h);
       q.o = q.p.slice();
-      if (q.pin) {   // held: ease to the hand, never teleport
-        q.p = add(q.p, limit(sub(q.pin, q.p), 6 * h));
-      } else {
-        q.p = add(q.p, v);
-        q.p[1] -= GRAVITY * h * h;
-      }
+      q.p = add(q.p, v);
+      q.p[1] -= GRAVITY * h * h;
       q.ground = false;
     }
   }
@@ -552,6 +554,13 @@ function stepBodies(bodies, world) {
     for (const body of moving) {
       const P = body.pts;
       limitJoints(P);
+      // a hand holds one spot on a limb, with a little give so it cannot fight the joints
+      for (const g of body.grabs || []) {
+        const a = P[g.a], b = P[g.b], wa = 1 - g.t, wb = g.t;
+        const at = add(mul(a.p, wa), mul(b.p, wb));
+        const fix = limit(mul(sub(g.target, at), .2 / (wa*wa + wb*wb)), .02);
+        for (const [q, w] of [[a, wa], [b, wb]]) for (let i = 0; i < 3; i++) { q.p[i] += fix[i]*w; q.o[i] += fix[i]*w*.5; }
+      }
       for (const [c, e, min] of body.pairs) collide(P, P, c, e, min);
       for (const l of body.links) {
         const a = P[l.a], b = P[l.b], d = sub(b.p, a.p), len = size(d) || 1e-6;
@@ -579,6 +588,11 @@ function stepBodies(bodies, world) {
   }
   for (const body of moving) {
     const P = body.pts;
+    // muscles: ease every joint toward the animated pose, without adding speed
+    if (body.muscle) for (const n in P) {
+      const q = P[n], k = body.muscle.k[n], d = mul(sub(body.muscle.target[n], q.p), k);
+      for (let i = 0; i < 3; i++) { q.p[i] += d[i]; q.o[i] += d[i]; q.o[i] += (q.p[i] - q.o[i]) * k * .5; }
+    }
     let speed = 0;
     for (const n in P) {
       const q = P[n];
@@ -642,7 +656,7 @@ function makeNpc(sex, gltf, x, index) {
   });
   const npc = { sex, model, bones, list, bodyMat, state: 'idle', timer: rand(2, 5), parts: {},
     homeX: x, target: new THREE.Vector3(), calm: 0, age: 0, pain: 0, blend: 1,
-    nextBlink: rand(2, 6), lastDt: 1 / 72, still: 0, shut: 0, gaze: null, gazeTime: 0, look: 0, thud: false, step: 0, grunt: 0 };
+    nextBlink: rand(2, 6), holds: 0, loose: 0, blendTime: 1.7, anim: null, lastDt: 1 / 72, still: 0, shut: 0, gaze: null, gazeTime: 0, look: 0, thud: false, step: 0, grunt: 0 };
 
   // Where the joints sit in the standing pose
   const at = b => bones[b].getWorldPosition(new THREE.Vector3());
@@ -676,7 +690,6 @@ function makeNpc(sex, gltf, x, index) {
       else if (speed > 3.5) npc.knock = push;
       else if (speed > 1) npc.flinch = name === 'head' ? 'Hit_Head' : 'Hit_Chest';
     });
-    entities.push(part);
     npc.parts[name] = part;
   }
   syncParts(npc, npc.restPose);
@@ -698,7 +711,7 @@ function makeNpc(sex, gltf, x, index) {
   npc.shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 0.7), shadowMat);
   npc.shadow.rotation.x = -Math.PI / 2;
   scene.add(npc.shadow);
-  play(npc, sex === 'female' ? 'f_idle' : 'idle');
+  play(npc, 'idle');
   npcs.push(npc);
 }
 
@@ -718,7 +731,7 @@ function play(npc, name, once = false, fade = 0.3) {
   npc.action = next;
   return clip.duration;
 }
-const idleName = n => n.sex === 'female' ? 'f_idle' : 'idle';
+const idleName = () => 'idle';
 
 function grunt(npc) {
   const now = performance.now();
@@ -744,7 +757,6 @@ function joints(npc) {
 function syncParts(npc, J) {
   for (const [name, [a, b]] of Object.entries(PARTS)) {
     const p = npc.parts[name];
-    if (p.held) continue;
     const from = V(J[a]), to = V(J[b]);
     p.body.type = CANNON.Body.KINEMATIC;
     p.body.velocity.setZero();
@@ -754,26 +766,6 @@ function syncParts(npc, J) {
     p.body.position.copy(p.mesh.position);
     p.body.quaternion.copy(p.mesh.quaternion);
   }
-}
-
-function fall(npc, push) {
-  const body = makeBody(npc.restPose), P = body.pts;
-  for (const n in P) {
-    P[n].p = npc.cur[n].slice();
-    const v = limit(mul(sub(npc.cur[n], npc.prev[n]), STEP / npc.lastDt), 2 * STEP);   // keep walking momentum
-    P[n].o = sub(P[n].p, v);
-  }
-  if (push) for (const n of ['chest','neck','top','shL','shR','hips'])
-    P[n].o = sub(P[n].o, mul(push.toArray(), STEP));
-  const f = v1.set(0, 0, 1).applyQuaternion(npc.model.quaternion);
-  for (const n of ['knL','knR']) P[n].o = sub(P[n].o, [f.x * .5 * STEP, 0, f.z * .5 * STEP]);   // knees give first
-  npc.body = body;
-  npc.state = 'ragdoll';
-  npc.from = snapshot(npc);
-  npc.age = npc.still = 0;
-  npc.thud = false;
-  npc.pain = 0.5;
-  grunt(npc);
 }
 
 // Hands come out gently to guard the fall
@@ -823,26 +815,6 @@ function poseBones(npc) {
   }
 }
 
-// Held limbs follow your hand, let-go limbs keep a little of its speed
-function handsOn(npc) {
-  const P = npc.body.pts;
-  for (const n in P) P[n].pin = null;
-  for (const [name, [a, b]] of Object.entries(PARTS)) {
-    const p = npc.parts[name];
-    if (p.held) {
-      const half = v1.set(0, p.len / 2, 0).applyQuaternion(q1.copy(p.body.quaternion));
-      const c = p.body.position;
-      P[a].pin = [c.x - half.x, c.y - half.y, c.z - half.z];
-      P[b].pin = [c.x + half.x, c.y + half.y, c.z + half.z];
-      npc.age = 0;
-    } else if (p.body.type === CANNON.Body.DYNAMIC) {
-      const v = limit([p.body.velocity.x, p.body.velocity.y, p.body.velocity.z], 3.5);
-      for (const n of [a, b]) P[n].o = sub(P[n].p, mul(v, STEP));
-      npc.body.asleep = false;
-    }
-  }
-}
-
 function getUp(npc) {
   const hips = npc.bones.hips, P = npc.body.pts;
   npc.model.updateMatrixWorld(true);
@@ -864,6 +836,7 @@ function getUp(npc) {
   play(npc, 'cidle');
   npc.state = 'rising';
   npc.timer = 1.8;
+  npc.blendTime = 1.7;
   npc.body = null;
 }
 
@@ -910,7 +883,7 @@ function think(npc, dt, player) {
       npc.target.set(npc.homeX + rand(-0.8, 0.8), 0, rand(-3.2, -1.5));
       npc.state = 'walk';
       npc.timer = 6;
-      play(npc, npc.sex === 'female' ? 'f_walk' : 'walk');
+      play(npc, 'walk');
     } else {
       const pick = ['Yawn', 'LookAtWatch', 'ArmsCrossed_Standing', 'ThumbUp', 'PointAt'];
       npc.timer = play(npc, 'mocap_' + pick[Math.floor(Math.random() * pick.length)], true);
@@ -931,59 +904,226 @@ function face(npc, dt) {
     npc.gazeTime = rand(0.8, 1.6);
   }
   const falling = npc.state === 'ragdoll';
-  const held = Object.values(npc.parts).some(p => p.held);
+  const held = npc.holds > 0;
   let name = 'normal';
   if (npc.pain > 0) name = 'pain';
   else if (falling && !held && npc.thud) name = npc.still > 1.5 ? 'squint' : 'blink';
-  else if (falling || npc.state === 'rising') name = npc.shut > 0 ? 'frown_blink' : 'frown';
+  else if (falling || held || npc.state === 'active' || npc.state === 'rising') name = npc.shut > 0 ? 'frown_blink' : 'frown';
   else if (npc.shut > 0) name = 'blink';
   else if (npc.gaze && npc.gazeTime > 0) name = npc.gaze;
   const map = npc.faces[name] || npc.faces.normal;
   if (npc.bodyMat.map !== map) npc.bodyMat.map = map;
 }
 
+// ---------- hands: touch, grab and punch ----------
+const holdsOn = n => hands.filter(h => h.npcGrab?.npc === n);
+const jointsOf = n => n.body ? Object.fromEntries(Object.entries(n.body.pts).map(([k, q]) => [k, q.p])) : n.cur;
+const fist = hand => hand.look.model.getWorldPosition(new THREE.Vector3()).toArray();
+
+// closest limb to a point: gap is the distance from its surface
+function touching(at) {
+  let best = null;
+  for (const n of npcs) {
+    const J = jointsOf(n);
+    for (const [a, b, r] of CAPSULES) {
+      const c = closest(J[a], J[b], at, at), gap = c.d - r;
+      if (!best || gap < best.gap) best = { npc: n, a, b, t: c.s, gap, out: c.gap, d: c.d, r };
+    }
+  }
+  return best;
+}
+
+function grabNpc(hand) {
+  if (!hand.look) return false;
+  const at = fist(hand), hit = touching(at);
+  if (!hit || hit.gap > 0.09) return false;
+  const J = jointsOf(hit.npc);
+  const point = add(mul(J[hit.a], 1 - hit.t), mul(J[hit.b], hit.t));
+  hand.npcGrab = { npc: hit.npc, a: hit.a, b: hit.b, t: hit.t, offset: sub(point, at) };
+  sfx('click', V(at), 0.4);
+  hand.source?.gamepad?.hapticActuators?.[0]?.pulse(0.4, 40);
+  return true;
+}
+
+// Still on their feet, but loosened up so a hand or a punch can move them
+function loosen(n) {
+  if (n.state === 'active' || n.state === 'ragdoll') return;
+  const body = makeBody(n.restPose);
+  for (const k in body.pts) {
+    body.pts[k].p = n.cur[k].slice();
+    body.pts[k].o = n.cur[k].slice();
+  }
+  body.muscle = { target: n.cur, k: {} };
+  n.body = body;
+  n.state = 'active';
+  n.loose = 0;
+  play(n, 'idle');
+}
+
+// how firmly each joint holds its pose: the limb you have hold of gives way
+function muscles(n) {
+  const k = {}, stagger = Math.max(0, n.loose);
+  for (const j in n.body.pts) k[j] = 0.12 * (1 - Math.min(0.85, stagger));
+  for (const h of holdsOn(n)) {
+    const j = h.npcGrab.b.slice(0, 2);
+    const side = h.npcGrab.b.slice(-1);
+    const soft = j === 'el' || j === 'ha' ? ['el' + side, 'ha' + side]
+      : j === 'kn' || j === 'an' ? ['kn' + side, 'an' + side, 'to' + side]
+      : j === 'ne' || j === 'to' ? ['neck', 'top'] : ['chest', 'neck', 'top', 'shL', 'shR'];
+    for (const x of soft) k[x] = 0.006;
+  }
+  n.body.muscle.k = k;
+}
+
+function fall(npc, push) {
+  if (npc.state !== 'active') loosen(npc);
+  const P = npc.body.pts;
+  npc.body.muscle = null;
+  if (push) for (const n of ['chest','neck','top','shL','shR','hips'])
+    P[n].o = sub(P[n].o, mul(push.toArray(), STEP));
+  const f = v1.set(0, 0, 1).applyQuaternion(npc.model.quaternion);
+  for (const n of ['knL','knR']) P[n].o = sub(P[n].o, [f.x * .4 * STEP, 0, f.z * .4 * STEP]);   // knees give first
+  npc.state = 'ragdoll';
+  npc.from = snapshot(npc);
+  npc.age = npc.still = 0;
+  npc.thud = false;
+  npc.pain = 0.5;
+  grunt(npc);
+}
+
+function punched(hit, velocity, speed, hand) {
+  const n = hit.npc;
+  if (performance.now() - (n.lastHit || 0) < 300) return;
+  n.lastHit = performance.now();
+  const head = hit.b === 'top';
+  const push = velocity.clone().clampLength(0, 4).multiplyScalar(0.55);
+  hand.source?.gamepad?.hapticActuators?.[0]?.pulse(Math.min(1, speed / 3), 90);
+  sfx(Math.random() < 0.5 ? 'thud1' : 'thud2', V(fist(hand)), 0.5, 0);
+  n.pain = 0.7;
+  if (n.state !== 'ragdoll') {
+    if (speed > (head ? 3.2 : 4.2) || n.loose > 0.8) return fall(n, push);   // knockout
+    loosen(n);
+    n.loose = Math.min(1, n.loose + speed * 0.22);                          // reeling
+    grunt(n);
+  }
+  n.body.asleep = false;
+  n.body.calm = 0;
+  for (const j of [hit.a, hit.b]) n.body.pts[j].o = sub(n.body.pts[j].o, mul(push.toArray(), STEP * 1.5));
+}
+
+const handBalls = hands.map(() => {
+  const b = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC, shape: new CANNON.Sphere(0.05) });
+  world.addBody(b);
+  return b;
+});
+
+function updateHands(dt) {
+  const solid = [];
+  hands.forEach((hand, i) => {
+    const ball = handBalls[i];
+    if (!hand.source || !hand.look || !renderer.xr.isPresenting) {
+      ball.collisionResponse = false;
+      ball.position.set(0, -20, 0);
+      return;
+    }
+    const holder = hand.look.model.parent;
+    holder.position.set(0, 0, 0);
+    holder.updateWorldMatrix(true, true);
+    const at = fist(hand);
+    const local = rig.worldToLocal(V(at));           // so walking does not count as a swing
+    const move = hand.last ? local.clone().sub(hand.last).divideScalar(Math.max(dt, 0.001)) : new THREE.Vector3();
+    hand.last = local;
+    move.applyQuaternion(rig.quaternion);
+    hand.velocity = (hand.velocity || new THREE.Vector3()).lerp(move, 0.5);
+    const speed = Math.min(hand.velocity.length(), 8);
+
+    // hands push boxes, except just after letting one go
+    if (hand.item) hand.freed = performance.now() + 300;
+    ball.collisionResponse = !hand.item && !(performance.now() < hand.freed);
+    ball.position.set(...at);
+    ball.velocity.set(hand.velocity.x, hand.velocity.y, hand.velocity.z);
+    ball.aabbNeedsUpdate = true;
+
+    if (hand.npcGrab) return;
+    const hit = touching(at);
+    if (!hit || hit.gap > 0.045) return;
+    if (speed > 1.4) punched(hit, hand.velocity, speed, hand);
+    else if (hit.npc.state !== 'ragdoll' && speed > 0.15) {     // a gentle push
+      loosen(hit.npc);
+      for (const j of [hit.a, hit.b]) hit.npc.body.pts[j].o = sub(hit.npc.body.pts[j].o, mul(hand.velocity.toArray(), STEP * 0.08));
+    }
+    solid.push([at, at, 0.045]);
+    // the hand you see stops at their skin
+    const depth = Math.min(0.045 - hit.gap, 0.2);
+    if (hit.d > 1e-4) {
+      const out = V(hit.out).multiplyScalar(-depth / hit.d);
+      holder.position.copy(out.applyQuaternion(holder.parent.getWorldQuaternion(q1).invert()));
+    }
+  });
+  return solid;
+}
+
 function updateNpcs(dt) {
   camera.getWorldPosition(head);
+  const handSolids = updateHands(dt);
   const standing = [];
+
+  // 1. animate everyone who is on their feet, and decide who goes down
   for (const n of npcs) {
-    const parts = Object.values(n.parts);
-    if (n.state !== 'ragdoll' && parts.some(p => p.held)) fall(n);
-    else if (n.knock && n.state !== 'ragdoll') fall(n, n.knock);
+    const holds = holdsOn(n);
+    n.holds = holds.length;
+    if (n.holds && n.state === 'rising' && n.blend < 0.7) fall(n);   // still on the floor: limp
+    if (n.holds) loosen(n);
+    if (n.knock && n.state !== 'ragdoll') fall(n, n.knock);
     n.knock = null;
     if (n.state !== 'ragdoll') {
-      for (const [a, b, r] of CAPSULES) standing.push([n.cur[a], n.cur[b], r]);
-      continue;
+      restore(n, n.clean);
+      n.mixer.update(dt);
+      n.clean = snapshot(n);
+      if (n.state !== 'active') think(n, dt, head);
+      n.anim = joints(n);
     }
-    handsOn(n);
-    if (n.nudge) {
+    for (const h of holds) {
+      const g = h.npcGrab;
+      g.target = add(fist(h), g.offset);
+      if (n.state === 'active') {     // dragged or lifted too far: they lose their footing
+        const want = add(mul(n.anim[g.a], 1 - g.t), mul(n.anim[g.b], g.t));
+        const arm = /^(el|ha)/.test(g.b), pull = size(sub(g.target, want));
+        if (pull > (arm ? 0.55 : 0.3) || g.target[1] - want[1] > (arm ? 0.45 : 0.18) || n.holds > 1 && pull > 0.3) fall(n);
+      }
+    }
+    if (n.body) {
+      n.body.grabs = holds.map(h => h.npcGrab);
+      if (n.state === 'active') { n.body.muscle.target = n.anim; muscles(n); }
+    }
+    if (n.nudge && n.body) {
       const [name, push] = n.nudge;
       for (const j of PARTS[name].slice(0, 2)) n.body.pts[j].o = sub(n.body.pts[j].o, mul(push.toArray(), STEP));
       n.body.asleep = false;
       n.body.calm = 0;
-      n.nudge = null;
     }
+    n.nudge = null;
+    if (n.state !== 'ragdoll' && n.state !== 'active')
+      for (const [a, b, r] of CAPSULES) standing.push([n.cur[a], n.cur[b], r]);
   }
 
-  // fixed small steps, so a fall looks the same at any frame rate
-  const down = npcs.filter(n => n.state === 'ragdoll');
+  // 2. physics in fixed small steps, so it feels the same at any frame rate
+  const sim = npcs.filter(n => n.body);
   simTime = Math.min(simTime + dt, STEP * 8);
   while (simTime >= STEP) {
     simTime -= STEP;
-    for (const n of down) { n.age += STEP; if (!n.body.asleep) brace(n); }
-    if (down.length) stepBodies(down.map(n => n.body), { boxes: OBSTACLES, capsules: standing });
+    for (const n of sim) {
+      n.age += STEP;
+      if (n.state === 'ragdoll' && !n.body.asleep && !n.holds) brace(n);
+    }
+    if (sim.length) stepBodies(sim.map(n => n.body), { boxes: OBSTACLES, capsules: standing.concat(handSolids) });
   }
 
+  // 3. draw
   for (const n of npcs) {
     if (n.state === 'ragdoll') {
       poseBones(n);
-      if (n.age < 0.2) {                 // no snap from animation to ragdoll
-        const k = n.age / 0.2;
-        n.list.forEach((b, i) => {
-          b.position.lerpVectors(n.from[i][0], v1.copy(b.position), k);
-          q1.copy(b.quaternion);
-          b.quaternion.copy(n.from[i][1]).slerp(q1, k);
-        });
-      }
+      if (n.age < 0.2) blendFrom(n, n.age / 0.2);
       const P = n.body.pts;
       if (!n.thud && n.age > 0.2 && P.chest.ground) {
         n.thud = true;
@@ -991,35 +1131,36 @@ function updateNpcs(dt) {
         sfx(Math.random() < 0.5 ? 'thud1' : 'thud2', n.parts.chest.mesh.position, 0.8);
         grunt(n);
       }
-      syncParts(n, Object.fromEntries(Object.entries(P).map(([k, q]) => [k, q.p])));
-      n.still = n.body.asleep ? n.still + dt : 0;
+      syncParts(n, jointsOf(n));
+      n.still = n.body.asleep && !n.holds ? n.still + dt : 0;
       if (n.still > 2.5) getUp(n);
     } else {
-      restore(n, n.clean);
-      n.mixer.update(dt);
-      n.clean = snapshot(n);
-      think(n, dt, head);
-      if (n.blend < 1) {                 // ease up from the floor
-        n.blend = Math.min(1, n.blend + dt / 1.7);
-        const k = n.blend * n.blend * (3 - 2 * n.blend);
-        n.list.forEach((b, i) => {
-          b.position.lerpVectors(n.from[i][0], v1.copy(b.position), k);
-          q1.copy(b.quaternion);
-          b.quaternion.copy(n.from[i][1]).slerp(q1, k);
-        });
+      if (n.state === 'active') {
+        bendBones(n);
+        // step along with the pull instead of staying rooted
+        const P = n.body.pts;
+        const x = P.hips.p[0] - n.anim.hips[0], z = P.hips.p[2] - n.anim.hips[2];
+        if (Math.hypot(x, z) > 0.05) {
+          n.model.position.x += x * Math.min(1, dt * 3);
+          n.model.position.z += z * Math.min(1, dt * 3);
+        }
+        n.loose = Math.max(0, n.loose - dt * 0.6);
+        n.calmFor = n.holds || n.loose > 0 ? 0 : (n.calmFor || 0) + dt;
+        if (n.calmFor > 0.7) {          // recovered
+          n.from = snapshot(n);
+          n.blend = 0;
+          n.blendTime = 0.4;
+          n.body = null;
+          n.state = 'idle';
+          n.timer = 2;
+        }
+      } else if (n.blend < 1) {
+        n.blend = Math.min(1, n.blend + dt / n.blendTime);
+        blendFrom(n, n.blend * n.blend * (3 - 2 * n.blend));
       }
-      // turn the head to watch you
-      n.model.updateMatrixWorld(true);
-      const h = n.bones.head;
-      h.getWorldPosition(v1);
-      let want = angleTo(n.model.rotation.y, Math.atan2(head.x - v1.x, head.z - v1.z));
-      if (n.state === 'rising' || Math.abs(want) > 1.6 || v1.distanceTo(head) > 3.5) want = 0;
-      n.look += (THREE.MathUtils.clamp(want, -0.9, 0.9) - n.look) * Math.min(1, dt * 5);
-      h.parent.getWorldQuaternion(q2);
-      qs.setFromAxisAngle(UP, n.look);
-      h.quaternion.premultiply(q1.copy(q2).invert().multiply(qs).multiply(q2));
+      lookAtPlayer(n, dt);
       n.prev = n.cur;
-      n.cur = joints(n);
+      n.cur = n.state === 'active' ? jointsOf(n) : joints(n);
       n.lastDt = Math.max(dt, STEP);
       syncParts(n, n.cur);
     }
@@ -1029,24 +1170,41 @@ function updateNpcs(dt) {
   }
 }
 
-// A fast swing of your hand knocks someone over
-function punch(dt) {
-  if (!renderer.xr.isPresenting) return;
-  for (const hand of hands) {
-    if (!hand.source) continue;
-    hand.anchor.getWorldPosition(v1);
-    const local = rig.worldToLocal(v1.clone());   // so walking does not count as a swing
-    const speed = hand.last ? local.distanceTo(hand.last) / Math.max(dt, 0.001) : 0;
-    const dir = hand.last ? local.clone().sub(hand.last).applyQuaternion(rig.quaternion).normalize() : null;
-    hand.last = local;
-    if (speed < 2.8 || speed > 15 || hand.item) continue;
-    for (const n of npcs) {
-      if (n.state === 'ragdoll') continue;
-      if (!Object.values(n.parts).some(p => p.mesh.position.distanceTo(v1) < 0.16)) continue;
-      n.knock = dir.clone().multiplyScalar(Math.min(speed, 4) * 0.4);
-      hand.source.gamepad?.hapticActuators?.[0]?.pulse(0.8, 80);
-    }
+function blendFrom(n, k) {
+  n.list.forEach((b, i) => {
+    b.position.lerpVectors(n.from[i][0], v1.copy(b.position), k);
+    q1.copy(b.quaternion);
+    b.quaternion.copy(n.from[i][1]).slerp(q1, k);
+  });
+}
+
+// bend the animated pose by however far the physics has moved each limb
+function bendBones(n) {
+  const P = n.body.pts, A = n.anim, hips = n.bones.hips;
+  hips.parent.updateWorldMatrix(true, false);
+  const moved = V(sub(P.hips.p, A.hips)).add(hips.getWorldPosition(new THREE.Vector3()));
+  hips.position.copy(hips.parent.worldToLocal(moved));
+  for (const [name, a, b] of [['hips','hips','chest'], ['chest','chest','neck'], ['head','neck','top'],
+      ...['L','R'].flatMap(s => [['arm'+s,'sh'+s,'el'+s], ['fore'+s,'el'+s,'ha'+s], ['thigh'+s,'th'+s,'kn'+s], ['shin'+s,'kn'+s,'an'+s]])]) {
+    const bone = n.bones[name];
+    n.model.updateMatrixWorld(true);
+    const now = joints(n);
+    const swing = new THREE.Quaternion().setFromUnitVectors(V(sub(now[b], now[a])).normalize(), V(sub(P[b].p, P[a].p)).normalize());
+    const parent = bone.parent.getWorldQuaternion(new THREE.Quaternion());
+    bone.quaternion.premultiply(parent.clone().invert().multiply(swing).multiply(parent));
   }
+}
+
+function lookAtPlayer(n, dt) {
+  n.model.updateMatrixWorld(true);
+  const h = n.bones.head;
+  h.getWorldPosition(v1);
+  let want = angleTo(n.model.rotation.y, Math.atan2(head.x - v1.x, head.z - v1.z));
+  if (n.state === 'rising' || Math.abs(want) > 1.6 || v1.distanceTo(head) > 3.5) want = 0;
+  n.look += (THREE.MathUtils.clamp(want, -0.9, 0.9) - n.look) * Math.min(1, dt * 5);
+  h.parent.getWorldQuaternion(q2);
+  qs.setFromAxisAngle(UP, n.look);
+  h.quaternion.premultiply(q1.copy(q2).invert().multiply(qs).multiply(q2));
 }
 
 [['male', -0.9], ['female', 0.9]].forEach(([sex, x], i) =>
@@ -1059,7 +1217,6 @@ renderer.setAnimationLoop(() => {
   move(dt);
   rig.updateMatrixWorld(true);
   hands.forEach(h => { follow(h, t, dt); pose(h, dt); });
-  punch(dt);
   world.step(1 / 72, dt, 4);
   for (const e of entities) {
     if (e.body.position.y < -5) {   // fell off: put it back
