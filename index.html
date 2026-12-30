@@ -35,7 +35,10 @@ scene.background = new THREE.Color(0x1b2230);
 const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 100);
 camera.position.set(0, 1.6, 0.6);
 camera.lookAt(0, 0.9, -0.8);
-scene.add(camera);
+// The player rig: moving it moves your head and hands together
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
 scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 2));
 const sun = new THREE.DirectionalLight(0xffffff, 1.2);
 sun.position.set(3, 6, 2);
@@ -77,11 +80,11 @@ const hands = [0, 1].map(i => {
   const grip = renderer.xr.getControllerGrip(i);
   grip.add(new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.05, 0.11),
     new THREE.MeshLambertMaterial({ color: 0x7fd1c7 })));
-  scene.add(grip);
+  rig.add(grip);
   const hand = { grip, item: null, offset: new THREE.Vector3(),
                  rot: new THREE.Quaternion(), trail: [] };
   const controller = renderer.xr.getController(i);
-  scene.add(controller);
+  rig.add(controller);
   for (const n of ['squeeze', 'select']) {
     controller.addEventListener(n + 'start', () => grab(hand));
     controller.addEventListener(n + 'end', () => release(hand));
@@ -181,10 +184,46 @@ renderer.domElement.addEventListener('pointerdown', () => {
   }
 });
 
+// Left stick walks where you look, right stick snap turns 45 degrees
+const UP = new THREE.Vector3(0, 1, 0);
+const fwd = new THREE.Vector3(), side = new THREE.Vector3(), head = new THREE.Vector3();
+let canTurn = true;
+
+function move(dt) {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  for (const src of session.inputSources) {
+    if (!src.gamepad) continue;
+    const x = src.gamepad.axes[2] ?? 0, y = src.gamepad.axes[3] ?? 0;
+    if (src.handedness === 'left' && Math.hypot(x, y) > 0.15) {
+      camera.getWorldDirection(fwd);
+      fwd.y = 0;
+      fwd.normalize();
+      side.crossVectors(fwd, UP);
+      rig.position.addScaledVector(fwd, -y * 2 * dt).addScaledVector(side, x * 2 * dt);
+    }
+    if (src.handedness === 'right') {
+      if (canTurn && Math.abs(x) > 0.7) {
+        const a = -Math.sign(x) * Math.PI / 4;
+        camera.getWorldPosition(head);
+        rig.position.sub(head).applyAxisAngle(UP, a).add(head);
+        rig.rotateY(a);
+        canTurn = false;
+      } else if (Math.abs(x) < 0.3) canTurn = true;
+    }
+  }
+  // Keep your head over the platform
+  camera.getWorldPosition(head);
+  rig.position.x += THREE.MathUtils.clamp(head.x, -4.8, 4.8) - head.x;
+  rig.position.z += THREE.MathUtils.clamp(head.z, -4.8, 4.8) - head.z;
+}
+
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
+  move(dt);
+  rig.updateMatrixWorld(true);
   hands.forEach(h => follow(h, t));
   world.step(1 / 72, dt, 4);
   for (const e of entities) {
