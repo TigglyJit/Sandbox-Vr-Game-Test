@@ -708,6 +708,20 @@ function makeNpc(sex, gltf, x, index) {
   npc.clean = snapshot(npc);
   npc.mixer = new THREE.AnimationMixer(model);
   npc.clips = Object.fromEntries(gltf.animations.map(c => [c.name, c]));
+  const trial = new THREE.AnimationMixer(model);
+  const walk = npc.clips.walk;
+  trial.clipAction(walk).play();
+  let back = 1e9, front = -1e9;
+  for (let i = 0; i < 40; i++) {
+    trial.setTime(walk.duration * i / 40);
+    model.updateMatrixWorld(true);
+    const z = bones.footL.getWorldPosition(v1).z - model.position.z;
+    back = Math.min(back, z);
+    front = Math.max(front, z);
+  }
+  trial.stopAllAction();
+  restore(npc, npc.rest);
+  npc.pace = 2 * (front - back) / walk.duration;
   npc.shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 0.7), shadowMat);
   npc.shadow.rotation.x = -Math.PI / 2;
   scene.add(npc.shadow);
@@ -724,6 +738,7 @@ function play(npc, name, once = false, fade = 0.3) {
   const next = npc.mixer.clipAction(clip);
   if (npc.action === next && !once) return clip.duration;
   next.reset();
+  next.timeScale = name === 'idle' ? 0 : 1;
   next.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat);
   next.clampWhenFinished = once;
   next.play();
@@ -869,26 +884,21 @@ function think(npc, dt, player) {
   if (npc.state === 'walk') {
     const gap = Math.hypot(npc.target.x - pos.x, npc.target.z - pos.z);
     if (gap < 0.15 || near < 0.9 || npc.timer <= 0) {
-      npc.state = 'idle'; npc.timer = rand(2, 5); play(npc, idleName(npc));
+      npc.state = 'idle'; npc.timer = rand(5, 10); play(npc, idleName(npc));
     } else if (turnToward(npc, npc.target.x, npc.target.z, dt) < 0.6) {
-      pos.addScaledVector(v1.set(0, 0, 1).applyQuaternion(npc.model.quaternion), 0.65 * dt);
+      pos.addScaledVector(v1.set(0, 0, 1).applyQuaternion(npc.model.quaternion), npc.pace * dt);
       npc.step += dt;
       if (npc.step > 0.4) { npc.step = 0; sfx('step', pos, 0.25); }
     }
     return;
   }
-  if (near < 1.8) turnToward(npc, player.x, player.z, dt * 0.5);
   if (npc.timer <= 0) {
-    if (Math.random() < 0.5 && near > 1.2) {
+    if (near > 1.8) {
       npc.target.set(npc.homeX + rand(-0.8, 0.8), 0, rand(-3.2, -1.5));
       npc.state = 'walk';
       npc.timer = 6;
       play(npc, 'walk');
-    } else {
-      const pick = ['Yawn', 'LookAtWatch', 'ArmsCrossed_Standing', 'ThumbUp', 'PointAt'];
-      npc.timer = play(npc, 'mocap_' + pick[Math.floor(Math.random() * pick.length)], true);
-      npc.state = 'gesture';
-    }
+    } else npc.timer = 2;          // you're close: stay put and watch you
   }
 }
 
@@ -1140,7 +1150,7 @@ function updateNpcs(dt) {
         // step along with the pull instead of staying rooted
         const P = n.body.pts;
         const x = P.hips.p[0] - n.anim.hips[0], z = P.hips.p[2] - n.anim.hips[2];
-        if (Math.hypot(x, z) > 0.05) {
+        if (Math.hypot(x, z) > 0.2) {
           n.model.position.x += x * Math.min(1, dt * 3);
           n.model.position.z += z * Math.min(1, dt * 3);
         }
@@ -1200,11 +1210,34 @@ function lookAtPlayer(n, dt) {
   const h = n.bones.head;
   h.getWorldPosition(v1);
   let want = angleTo(n.model.rotation.y, Math.atan2(head.x - v1.x, head.z - v1.z));
-  if (n.state === 'rising' || Math.abs(want) > 1.6 || v1.distanceTo(head) > 3.5) want = 0;
-  n.look += (THREE.MathUtils.clamp(want, -0.9, 0.9) - n.look) * Math.min(1, dt * 5);
+  if (n.state === 'rising' || Math.abs(want) > 1.9 || v1.distanceTo(head) > 3.5) want = 0;
+  n.look += (THREE.MathUtils.clamp(want, -1.2, 1.2) - n.look) * Math.min(1, dt * 5);
   h.parent.getWorldQuaternion(q2);
   qs.setFromAxisAngle(UP, n.look);
   h.quaternion.premultiply(q1.copy(q2).invert().multiply(qs).multiply(q2));
+}
+
+const sign = document.createElement('canvas');
+sign.width = 1024;
+sign.height = 576;
+const sc = sign.getContext('2d');
+sc.fillStyle = '#f7f7f7';
+sc.fillRect(0, 0, 1024, 576);
+sc.fillStyle = '#111';
+sc.textAlign = 'center';
+sc.textBaseline = 'middle';
+sc.font = 'bold 110px sans-serif';
+sc.fillText('Hop on', 512, 220);
+sc.fillText('Secret Laboratory', 512, 360, 960);
+const signMap = new THREE.CanvasTexture(sign);
+signMap.colorSpace = THREE.SRGBColorSpace;
+const board = new THREE.Mesh(new THREE.PlaneGeometry(6, 3.4), new THREE.MeshBasicMaterial({ map: signMap }));
+board.position.set(0, 3.2, -8);
+scene.add(board);
+for (const x of [-2.4, 2.4]) {
+  const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.6, 0.18), new THREE.MeshLambertMaterial({ color: 0x333333 }));
+  post.position.set(x, 0.8, -8.05);
+  scene.add(post);
 }
 
 [['male', -0.9], ['female', 0.9]].forEach(([sex, x], i) =>
