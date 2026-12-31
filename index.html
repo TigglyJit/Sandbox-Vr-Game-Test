@@ -1240,6 +1240,95 @@ for (const x of [-2.4, 2.4]) {
   scene.add(post);
 }
 
+// ---------- billboard from a link ----------
+const BILLBOARD_URL = '';          // put a link here to set what everyone sees
+let showing = 0;
+const signText = sc.getImageData(0, 0, 1024, 576);
+
+function paint(source, w, h) {
+  const k = Math.min(1024 / w, 576 / h);
+  sc.fillStyle = '#000';
+  sc.fillRect(0, 0, 1024, 576);
+  sc.drawImage(source, (1024 - w * k) / 2, (576 - h * k) / 2, w * k, h * k);
+  signMap.needsUpdate = true;
+}
+
+async function showOnBillboard(url, say) {
+  const turn = ++showing;           // a newer link stops the older one
+  if (!url) {
+    sc.putImageData(signText, 0, 0);
+    signMap.needsUpdate = true;
+    return say('');
+  }
+  say('Loading…');
+  try {
+    if (/\.(mp4|webm|ogv)(\?|#|$)/i.test(url)) {
+      const v = Object.assign(document.createElement('video'),
+        { crossOrigin: 'anonymous', src: url, muted: true, loop: true, playsInline: true });
+      await v.play();
+      const tick = () => {
+        if (turn !== showing) return v.pause();
+        paint(v, v.videoWidth, v.videoHeight);
+        setTimeout(tick, 33);
+      };
+      tick();
+      return say('Playing');
+    }
+    const reply = await fetch(url);
+    if (!reply.ok) throw new Error();
+    const blob = await reply.blob();
+    if (blob.type === 'image/gif' && window.ImageDecoder) {
+      const gif = new ImageDecoder({ data: await blob.arrayBuffer(), type: blob.type });
+      await gif.tracks.ready;
+      await gif.completed;
+      const count = gif.tracks.selectedTrack.frameCount;
+      let i = 0;
+      const tick = async () => {
+        if (turn !== showing) return gif.close();
+        const { image } = await gif.decode({ frameIndex: i });
+        if (turn === showing) paint(image, image.displayWidth, image.displayHeight);
+        const wait = (image.duration || 100000) / 1000;
+        image.close();
+        i = (i + 1) % count;
+        setTimeout(tick, wait);
+      };
+      await tick();
+    } else {
+      const picture = await createImageBitmap(blob);
+      if (turn === showing) paint(picture, picture.width, picture.height);
+    }
+    say('Showing');
+  } catch {
+    say('That link didn’t load. Use a direct file link, or upload the file to your repo.');
+  }
+}
+
+{
+  const panel = document.createElement('div');
+  panel.style.cssText = 'position:fixed;left:8px;right:8px;bottom:84px;margin:auto;max-width:420px;z-index:5;' +
+    'display:flex;flex-wrap:wrap;gap:6px;font:16px sans-serif;color:#fff;text-shadow:0 1px 2px #000';
+  const input = Object.assign(document.createElement('input'), { type: 'url', placeholder: 'Billboard image, GIF or video link' });
+  input.style.cssText = 'flex:1;min-width:0;padding:8px;font:inherit';
+  const button = Object.assign(document.createElement('button'), { textContent: 'Show' });
+  button.style.cssText = 'padding:8px 14px;font:inherit';
+  const note = document.createElement('div');
+  note.style.width = '100%';
+  const say = text => { note.textContent = text; };
+  const apply = () => {
+    const url = input.value.trim();
+    try { localStorage.setItem('billboard', url); } catch {}
+    showOnBillboard(url, say);
+  };
+  button.onclick = apply;
+  input.onkeydown = e => { if (e.key === 'Enter') apply(); };
+  panel.append(input, button, note);
+  document.body.append(panel);
+  let saved = '';
+  try { saved = localStorage.getItem('billboard') || ''; } catch {}
+  input.value = saved || BILLBOARD_URL;
+  if (input.value) showOnBillboard(input.value, say);
+}
+
 [['male', -0.9], ['female', 0.9]].forEach(([sex, x], i) =>
   new GLTFLoader().parse(bytes(ASSETS.models[sex]), '', g => makeNpc(sex, g, x, i)));
 
